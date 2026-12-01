@@ -13,7 +13,7 @@ import (
 	"github.com/DekrovDev/siteprobe/internal/targets"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -34,8 +34,12 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("siteprobe", flag.ContinueOnError)
 	filePath := fs.String("file", "", "file containing domains/URLs (one per line)")
 	timeout := fs.Duration("timeout", 8*time.Second, "per-target timeout")
-	warnDays := fs.Int("warn-days", 14, "warn if TLS cert expires within N days")
-	fullDNS := fs.Bool("full-dns", false, "also query CNAME, MX, and TXT records")
+	warnDays := fs.Int("warn-days", 14, "warn if TLS cert or domain expires within N days")
+	fullDNS := fs.Bool("full-dns", false, "query CNAME, NS, MX, TXT, SPF, and DMARC")
+	checkRDAP := fs.Bool("rdap", false, "check domain registration expiry via RDAP")
+	checkSEO := fs.Bool("seo", false, "check robots.txt and sitemap.xml")
+	allChecks := fs.Bool("all", false, "enable all deep checks (--full-dns --rdap --seo)")
+	expectText := fs.String("expect", "", "require substring in HTTP response body")
 	strict := fs.Bool("strict", false, "treat warnings as failures (exit 1)")
 	asJSON := fs.Bool("json", false, "output JSON")
 
@@ -43,9 +47,16 @@ func run(args []string) int {
 		"file":      true,
 		"timeout":   true,
 		"warn-days": true,
+		"expect":    true,
 	}
 	if err := fs.Parse(reorderArgs(args, valueFlags)); err != nil {
 		return 2
+	}
+
+	if *allChecks {
+		*fullDNS = true
+		*checkRDAP = true
+		*checkSEO = true
 	}
 
 	var list []targets.Target
@@ -86,9 +97,12 @@ func run(args []string) int {
 	}
 
 	sum := probe.All(context.Background(), list, probe.Options{
-		Timeout:  *timeout,
-		WarnDays: *warnDays,
-		FullDNS:  *fullDNS,
+		Timeout:    *timeout,
+		WarnDays:   *warnDays,
+		FullDNS:    *fullDNS,
+		CheckRDAP:  *checkRDAP,
+		CheckSEO:   *checkSEO,
+		ExpectText: *expectText,
 	})
 
 	if *asJSON {
@@ -102,15 +116,17 @@ func run(args []string) int {
 	}
 
 	if sourceLabel != "" {
-		fmt.Printf("siteprobe (%s) [%dms]\n\n", sourceLabel, sum.TotalMs)
+		fmt.Printf("siteprobe v%s (%s) [%dms]\n\n", version, sourceLabel, sum.TotalMs)
 	} else {
-		fmt.Printf("siteprobe [%dms]\n\n", sum.TotalMs)
+		fmt.Printf("siteprobe v%s [%dms]\n\n", version, sum.TotalMs)
 	}
 
 	for _, r := range sum.Results {
 		httpSummary := "HTTP err"
 		if r.HTTP.Error == "" {
-			httpSummary = fmt.Sprintf("HTTP %d (%dms TTFB / %dms total)", r.HTTP.StatusCode, r.HTTP.TTFBMs, r.HTTP.TotalMs)
+			httpSummary = fmt.Sprintf("HTTP %d (%dms TTFB, %s, sec %d/%d)",
+				r.HTTP.StatusCode, r.HTTP.TTFBMs, r.HTTP.Compression,
+				r.HTTP.SecurityHeaders.Score, r.HTTP.SecurityHeaders.Max)
 			if r.HTTP.Redirects > 0 {
 				httpSummary += fmt.Sprintf(" [%d redir]", r.HTTP.Redirects)
 			}
@@ -119,7 +135,11 @@ func run(args []string) int {
 		tlsSummary := "plain HTTP"
 		if r.TLS.Checked {
 			if r.TLS.Valid {
-				tlsSummary = fmt.Sprintf("%s · %dd left (%s)", r.TLS.Version, r.TLS.DaysLeft, r.TLS.Issuer)
+				alpn := ""
+				if r.TLS.ALPN != "" {
+					alpn = " " + r.TLS.ALPN
+				}
+				tlsSummary = fmt.Sprintf("%s%s · %dd (%s, %s)", r.TLS.Version, alpn, r.TLS.DaysLeft, r.TLS.KeyAlgorithm, r.TLS.Issuer)
 			} else if r.TLS.NotAfter.IsZero() {
 				tlsSummary = "TLS invalid"
 			} else {
@@ -139,19 +159,33 @@ func run(args []string) int {
 			dnsSummary = "DNS err"
 		}
 
-		fmt.Printf("  %-4s  %-28s  %-22s  %-34s  %s\n",
+		fmt.Printf("  %-4s  %-22s  %-19s  %-38s  %s\n",
 			r.Status, r.Target.Host, dnsSummary, tlsSummary, httpSummary)
 
+		if r.HTTP.HTTPToHTTPS != "" {
+			fmt.Printf("        HTTP->HTTPS: %s\n", r.HTTP.HTTPToHTTPS)
+		}
+		if len(r.HTTP.SecurityHeaders.Missing) > 0 && (*allChecks || *strict) {
+			fmt.Printf("        Missing Sec: %s\n", strings.Join(r.HTTP.SecurityHeaders.Missing, ", "))
+		}
+		if *checkRDAP && r.RDAP.Checked {
+			if r.RDAP.Error != "" {
+				fmt.Printf("        RDAP:  unavailable (%s)\n", r.RDAP.Error)
+			} else if !r.RDAP.ExpiresAt.IsZero() {
+				fmt.Printf("        RDAP:  %s expires in %dd (%s)\n", r.RDAP.Domain, r.RDAP.DaysLeft, r.RDAP.Registrar)
+			}
+		}
 		if *fullDNS && r.DNS.Error == "" {
 			if r.DNS.CNAME != "" {
 				fmt.Printf("        CNAME: %s\n", r.DNS.CNAME)
 			}
-			if len(r.DNS.MX) > 0 {
-				fmt.Printf("        MX:    %s\n", strings.Join(r.DNS.MX, ", "))
+			if len(r.DNS.NS) > 0 {
+				fmt.Printf("        NS:    %s\n", strings.Join(r.DNS.NS, ", "))
 			}
-			if len(r.DNS.TXT) > 0 {
-				fmt.Printf("        TXT:   %d record(s)\n", len(r.DNS.TXT))
-			}
+			fmt.Printf("        Email: SPF=%v DMARC=%v\n", r.DNS.HasSPF, r.DNS.HasDMARC)
+		}
+		if *checkSEO && r.HTTP.Error == "" {
+			fmt.Printf("        SEO:   robots.txt=%d sitemap.xml=%d\n", r.HTTP.RobotsStatus, r.HTTP.SitemapStatus)
 		}
 		for _, w := range r.Warnings {
 			fmt.Printf("        WARN:  %s\n", w)
@@ -167,21 +201,25 @@ func run(args []string) int {
 }
 
 func printUsage() {
-	fmt.Print(`siteprobe - Fast parallel DNS, SSL/TLS, and HTTP/TTFB checker
+	fmt.Printf(`siteprobe v%s - Fast parallel DNS, SSL/TLS, RDAP, Security Headers & HTTP/TTFB checker
 
 Usage:
   siteprobe <domain|url> [more...] [flags]
   siteprobe --file domains.txt [flags]
 
 Flags:
+  --all              Enable all deep checks (--full-dns --rdap --seo)
   --file <path>      Read targets from a file (or auto-reads .siteprobe / CNAME)
+  --full-dns         Query CNAME, NS, MX, TXT, SPF, and DMARC
+  --rdap             Check domain registration expiry via RDAP
+  --seo              Check robots.txt and sitemap.xml status
+  --expect <text>    Require substring in HTTP response body
+  --warn-days <n>    Warn if TLS cert or domain expires within N days (default 14)
   --timeout <dur>    Per-target timeout (default 8s)
-  --warn-days <n>    Warn if TLS cert expires within N days (default 14)
-  --full-dns         Also query CNAME, MX, and TXT records
   --strict           Treat warnings as failures (exit 1)
   --json             Output machine-readable JSON
   --version          Print version
-`)
+`, version)
 }
 
 func reorderArgs(args []string, valueFlags map[string]bool) []string {

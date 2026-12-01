@@ -8,9 +8,10 @@ import (
 	"testing"
 )
 
-func TestCLIEndToEnd(t *testing.T) {
+func TestCLIEndToEndV2(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("Dekrov OK"))
 	}))
 	defer srv.Close()
 
@@ -20,7 +21,7 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if code := run([]string{"--file", listFile, "--json", "--strict"}); code != 0 {
+	if code := run([]string{"--file", listFile, "--expect", "Dekrov OK", "--seo", "--json", "--strict"}); code != 0 {
 		t.Fatalf("expected exit 0, got %d", code)
 	}
 
