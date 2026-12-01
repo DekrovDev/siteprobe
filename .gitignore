@@ -1,0 +1,5 @@
+/siteprobe
+/siteprobe.exe
+*.exe
+*.test
+*.out
